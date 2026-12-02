@@ -101,28 +101,52 @@ enum StorageLog {
             if Task.isCancelled { return [] }
             guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
             for line in text.split(separator: "\n") {
-                let fields = line.split(separator: ",")
-                guard fields.count >= 2,
-                      let date = formatter.date(from: String(fields[0])),
-                      let used = Int64(fields[1].trimmingCharacters(in: .whitespaces)) else { continue }
-                points.append(StoragePoint(date: date, used: used, bucketDays: 0))
+                if let point = parse(line, formatter: formatter) { points.append(point) }
             }
         }
         return points.sorted { $0.date < $1.date }
     }
 
-    static func append(date: Date, used: Int64, total: Int64) {
+    // 只有最近一小时的记录会影响下次采样，跨月时才需要查上个月的文件。
+    static func latestSample(since cutoff: Date, now: Date) -> Date? {
+        let current = fileURL(for: now)
+        let previous = fileURL(for: cutoff)
+        let formatter = timestampFormatter()
+        for url in current == previous ? [current] : [current, previous] {
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            for line in text.split(separator: "\n").reversed() {
+                if let point = parse(line, formatter: formatter), point.date <= now {
+                    if point.date >= cutoff { return point.date }
+                    break
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parse(_ line: Substring, formatter: DateFormatter) -> StoragePoint? {
+        let fields = line.split(separator: ",")
+        guard fields.count >= 2, let used = Int64(fields[1].trimmingCharacters(in: .whitespaces)) else { return nil }
+        // 兼容旧版 CSV 的本地时间，新记录带时区以便在切换时区后继续计时。
+        let timestamp = String(fields[0])
+        let date = timestamp.contains("T") ? try? Date(timestamp, strategy: .iso8601) : formatter.date(from: timestamp)
+        guard let date else { return nil }
+        return StoragePoint(date: date, used: used, bucketDays: 0)
+    }
+
+    static func append(date: Date, used: Int64, total: Int64) throws {
         let fileManager = FileManager.default
         prepare()
         let url = fileURL(for: date)
         if !fileManager.fileExists(atPath: url.path) {
-            try? "time,used_bytes,total_bytes\n".write(to: url, atomically: true, encoding: .utf8)
+            try "time,used_bytes,total_bytes\n".write(to: url, atomically: true, encoding: .utf8)
+            prune(fileManager)
         }
-        guard let handle = try? FileHandle(forWritingTo: url) else { return }
+        let handle = try FileHandle(forWritingTo: url)
         defer { try? handle.close() }
-        let line = "\(timestampFormatter().string(from: date)),\(used),\(total)\n"
-        _ = try? handle.seekToEnd()
-        try? handle.write(contentsOf: Data(line.utf8))
+        let line = "\(date.ISO8601Format()),\(used),\(total)\n"
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(line.utf8))
     }
 
     static func fileURL(for date: Date) -> URL {
@@ -166,6 +190,7 @@ final class StorageFeed {
     private var availability: [StorageRange: Bool] = [:]
     private var lastSampleAt: Date?
     private var activation: Task<Void, Never>?
+    private var cardVisible = false
     private var sampler: Task<Void, Never>?
 
     private static let sampleInterval: TimeInterval = 3600
@@ -175,7 +200,7 @@ final class StorageFeed {
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
             workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, self.sampler != nil else { return }
+                    guard let self, self.cardVisible, self.sampler != nil else { return }
                     self.refreshSnapshot()
                 }
             }
@@ -201,26 +226,27 @@ final class StorageFeed {
         rebuildSeries()
     }
 
-    /// 打开卡片：立刻读一次容量，并按“上次采样 + 1 小时”的节奏继续采样。
     func activate() {
-        guard activation == nil, sampler == nil else { return }
+        guard !cardVisible else { return }
+        cardVisible = true
         activation = Task { [weak self] in
             guard let self else { return }
-            await load()
+            // 读历史期间若恰好写入了新样本，用包含新记录的结果刷新卡片。
+            var before: Date?
+            repeat {
+                before = lastSampleAt
+                await load()
+            } while !Task.isCancelled && before != lastSampleAt
             guard !Task.isCancelled else { return }
-            // 打开卡片先读一次当前容量，日志写入仍按每小时一条。
-            self.refreshSnapshot()
-            self.activation = nil
-            self.startSampler()
+            if sampler != nil { refreshSnapshot() }
+            activation = nil
         }
     }
 
-    /// 收起卡片：停止采样，不做任何后台 I/O。
     func deactivate() {
+        cardVisible = false
         activation?.cancel()
         activation = nil
-        sampler?.cancel()
-        sampler = nil
         rawPoints = []
     }
 
@@ -235,46 +261,55 @@ final class StorageFeed {
         }
         guard !Task.isCancelled else { return }
         rawPoints = points
-        lastSampleAt = points.last?.date
         recomputeAvailability()
         clampRange()
         rebuildSeries()
     }
 
-    private func startSampler() {
-        sampler?.cancel()
+    func setDisplayAwake(_ awake: Bool) {
+        if !awake {
+            sampler?.cancel()
+            sampler = nil
+            return
+        }
+        guard sampler == nil else { return }
         sampler = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                if self.shouldSample {
-                    self.sample()
+                let now = Date()
+                if lastSampleAt == nil {
+                    lastSampleAt = StorageLog.latestSample(since: now.addingTimeInterval(-Self.sampleInterval), now: now)
                 }
-                let due = (self.lastSampleAt ?? Date()).addingTimeInterval(Self.sampleInterval)
-                let wait = max(1, due.timeIntervalSinceNow)
+                let wait: TimeInterval
+                if let lastSampleAt, (0..<Self.sampleInterval).contains(now.timeIntervalSince(lastSampleAt)) {
+                    wait = lastSampleAt.addingTimeInterval(Self.sampleInterval).timeIntervalSince(now)
+                } else {
+                    // 容量或日志暂时不可用时稍后重试，避免循环查询。
+                    wait = sample() ? Self.sampleInterval : 60
+                }
                 do { try await Task.sleep(for: .seconds(wait)) } catch { return }
             }
         }
     }
 
-    private var shouldSample: Bool {
-        guard let lastSampleAt else { return true }
-        return Date().timeIntervalSince(lastSampleAt) >= Self.sampleInterval
-    }
-
-    private func sample() {
-        guard let snapshot = readSnapshot() else { return }
+    private func sample() -> Bool {
+        guard let snapshot = readSnapshot() else { return false }
         let now = Date()
         self.snapshot = snapshot
+        do {
+            try StorageLog.append(date: now, used: snapshot.used, total: snapshot.total)
+        } catch { return false }
         lastSampleAt = now
+        guard cardVisible, activation == nil else { return true }
         let point = StoragePoint(date: now, used: snapshot.used, bucketDays: 0)
         let index = rawPoints.last.map { $0.date > now } == true
             ? rawPoints.firstIndex { $0.date > now } ?? rawPoints.endIndex
             : rawPoints.endIndex
         rawPoints.insert(point, at: index)
-        StorageLog.append(date: now, used: snapshot.used, total: snapshot.total)
         recomputeAvailability()
         clampRange()
         rebuildSeries()
+        return true
     }
 
     private func refreshSnapshot() {
