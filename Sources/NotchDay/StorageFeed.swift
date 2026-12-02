@@ -184,6 +184,8 @@ enum StorageLog {
 final class StorageFeed {
     private(set) var snapshot: StorageSnapshot?
     private(set) var series: [StoragePoint] = []
+    private(set) var seriesDate = Date()
+    private(set) var comparison: (point: StoragePoint, title: String)?
     private(set) var range: StorageRange = .day
 
     private var rawPoints: [StoragePoint] = []
@@ -193,7 +195,7 @@ final class StorageFeed {
     private var cardVisible = false
     private var sampler: Task<Void, Never>?
 
-    private static let sampleInterval: TimeInterval = 3600
+    static let sampleInterval: TimeInterval = 3600
 
     init() {
         let workspace = NSWorkspace.shared.notificationCenter
@@ -333,7 +335,18 @@ final class StorageFeed {
     }
 
     private func rebuildSeries() {
-        series = aggregate(range, now: Date())
+        seriesDate = Date()
+        series = aggregate(range, now: seriesDate)
+        guard range != .day, let first = rawPoints.first, first.date <= seriesDate else {
+            comparison = nil
+            return
+        }
+        if let span = range.span,
+           let baseline = rawPoints.last(where: { seriesDate.timeIntervalSince($0.date) >= span }) {
+            comparison = (baseline, range.deltaTitle)
+        } else {
+            comparison = (first, StorageRange.all.deltaTitle)
+        }
     }
 
     /// 取区间内的原始采样，并给出分桶粒度。
@@ -342,7 +355,10 @@ final class StorageFeed {
     private func window(_ range: StorageRange, now: Date) -> (points: ArraySlice<StoragePoint>, bucketDays: Int) {
         guard let first = rawPoints.first else { return ([], 0) }
         if range == .day {
-            return (rawPoints.drop(while: { $0.date < now.addingTimeInterval(-86_400) }), 0)
+            let start = now.addingTimeInterval(-86_400)
+            let lower = rawPoints.lastIndex { $0.date < start }.map { $0 + 1 } ?? rawPoints.startIndex
+            let recent = rawPoints[lower...].prefix { $0.date <= now }
+            return (recent, 0)
         }
         let covered = now.timeIntervalSince(first.date)
         let span: TimeInterval

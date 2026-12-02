@@ -65,21 +65,17 @@ struct StoragePage: View {
         }
     }
 
-    /// 刚开始记录时序列可能只覆盖一两个小时，写「较 1 天前」不准确。
     private var deltaTitle: String {
-        guard let first = feed.series.first else { return feed.range.deltaTitle }
-        let covered = Date().timeIntervalSince(first.date)
-        if feed.range == .day {
-            guard covered < 23 * 3600 else { return feed.range.deltaTitle }
-            if covered < 3600 { return "较上次" }
-            return "较 \(max(1, Int((covered / 3600).rounded()))) 小时前"
-        }
-        // 记录还没覆盖整个区间时，「较 1 年前」这类说法不成立。
-        if let span = feed.range.span, covered < span - 3600 { return "较记录起点" }
-        return feed.range.deltaTitle
+        if let comparison = feed.comparison { return comparison.title }
+        guard let first = feed.series.first, let last = feed.series.last else { return "" }
+        let hours = last.date.timeIntervalSince(first.date) / 3600
+        return hours < 1 ? "较上次采样" : "约 \(Int(hours.rounded())) 小时变化"
     }
 
     private var delta: Double? {
+        if let comparison = feed.comparison, let used = feed.snapshot?.used ?? feed.series.last?.used {
+            return Double(used - comparison.point.used) / 1_000_000_000
+        }
         guard let first = feed.series.first, let last = feed.series.last, feed.series.count >= 2 else { return nil }
         return Double(last.used - first.used) / 1_000_000_000
     }
@@ -87,9 +83,10 @@ struct StoragePage: View {
     /// 图表横轴窗口。区间跨度大于已有记录时把窗口收到记录起点，
     /// 否则刚开始记录的几个点会全挤在最右侧的一条缝里，看着像没有曲线。
     private var window: (start: Date, end: Date) {
-        let end = Date()
+        let end = feed.seriesDate
         let span = feed.range.span ?? max(86_400, feed.series.last?.date.timeIntervalSince(feed.series.first?.date ?? end) ?? 0)
         let start = end.addingTimeInterval(-span)
+        if feed.range == .day { return (start, end) }
         guard let first = feed.series.first else { return (start, end) }
         let recorded = end.timeIntervalSince(first.date)
         guard recorded < span else { return (start, end) }
@@ -106,6 +103,7 @@ struct StoragePage: View {
                     points: feed.series,
                     start: window.start,
                     end: window.end,
+                    hourly: feed.range == .day,
                     tint: tint
                 )
             } else {
@@ -124,10 +122,9 @@ struct StoragePage: View {
         HStack {
             Text(axisLabel(window.start))
             Spacer()
-            Text(axisLabel(midDate))
-            Spacer()
             Text("现在")
         }
+        .overlay { Text(axisLabel(midDate)) }
         .font(.system(size: 10))
         .foregroundStyle(.white.opacity(0.45))
         .padding(.leading, StorageChart.gutter)
@@ -182,6 +179,7 @@ private struct StorageChart: View {
     let points: [StoragePoint]
     let start: Date
     let end: Date
+    let hourly: Bool
     let tint: Color
 
     var body: some View {
@@ -198,20 +196,21 @@ private struct StorageChart: View {
                 )
             }
 
+            let runs = Self.runs(points, hourly: hourly)
             ZStack(alignment: .topLeading) {
                 grid(plot: plot)
-                if coords.count >= 2 {
-                    area(coords, plot: plot)
-                    line(coords)
-                }
-                // 只有一条记录时没有曲线，直接把这个点标出来。
-                if coords.count == 1 {
-                    StorageDot(point: Self.clamped(coords[0], in: plot), tint: tint)
+                ForEach(runs, id: \.lowerBound) { run in
+                    if run.count == 1 {
+                        StorageDot(point: Self.clamped(coords[run.lowerBound], in: plot), tint: tint)
+                    } else {
+                        area(coords[run], plot: plot)
+                        line(coords[run])
+                    }
                 }
                 // 悬停状态收在这一层里：鼠标移动只重绘游标和浮层，
                 // 不会连带把整张卡片重新求值。
                 StorageHover(
-                    points: points, coords: coords, plot: plot,
+                    points: points, coords: coords, runs: hourly ? runs : nil, plot: plot,
                     width: geometry.size.width, tint: tint
                 )
                 ticks(bounds: bounds, plot: plot)
@@ -221,6 +220,22 @@ private struct StorageChart: View {
         .accessibilityElement()
         .accessibilityLabel("储存空间趋势")
         .accessibilityValue(chartSummary)
+    }
+
+    static func runs(_ points: [StoragePoint], hourly: Bool) -> [Range<Int>] {
+        guard !points.isEmpty else { return [] }
+        guard hourly else { return [points.indices] }
+        var result: [Range<Int>] = []
+        var start = 0
+        for i in points.indices.dropFirst() {
+            let gap = points[i].date.timeIntervalSince(points[i - 1].date)
+            if gap >= 2 * StorageFeed.sampleInterval {
+                result.append(start..<i)
+                start = i
+            }
+        }
+        result.append(start..<points.endIndex)
+        return result
     }
 
     private var chartSummary: String {
@@ -259,7 +274,7 @@ private struct StorageChart: View {
         .stroke(.white.opacity(0.07), lineWidth: 1)
     }
 
-    private func area(_ coords: [CGPoint], plot: CGRect) -> some View {
+    private func area(_ coords: ArraySlice<CGPoint>, plot: CGRect) -> some View {
         curve(coords, closeTo: plot.maxY)
             .fill(
                 LinearGradient(
@@ -269,18 +284,18 @@ private struct StorageChart: View {
             )
     }
 
-    private func line(_ coords: [CGPoint]) -> some View {
+    private func line(_ coords: ArraySlice<CGPoint>) -> some View {
         curve(coords, closeTo: nil)
             .stroke(tint, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
     }
 
-    private func curve(_ coords: [CGPoint], closeTo bottom: CGFloat?) -> Path {
+    private func curve(_ coords: ArraySlice<CGPoint>, closeTo bottom: CGFloat?) -> Path {
         var path = Path()
         guard let first = coords.first else { return path }
         path.move(to: first)
-        if coords.count > 2 {
+        if !hourly, coords.count > 2, let last = coords.last {
             // 首尾各补一个端点，让曲线穿过全部采样点。
-            let nodes = [first] + coords + [coords[coords.count - 1]]
+            let nodes = [first] + Array(coords) + [last]
             var knots = [CGFloat](repeating: 0, count: nodes.count)
             for index in 1..<nodes.count {
                 let dx = nodes[index].x - nodes[index - 1].x
@@ -385,6 +400,7 @@ private struct StorageChart: View {
 private struct StorageHover: View {
     let points: [StoragePoint]
     let coords: [CGPoint]
+    let runs: [Range<Int>]?
     let plot: CGRect
     let width: CGFloat
     let tint: Color
@@ -398,7 +414,7 @@ private struct StorageHover: View {
             .onContinuousHover { phase in
                 switch phase {
                 case let .active(location):
-                    let nearest = Self.nearest(to: location.x, coords: coords)
+                    let nearest = Self.nearest(to: location.x, coords: coords, runs: runs)
                     if nearest != index { index = nearest }
                 case .ended:
                     if index != nil { index = nil }
@@ -432,12 +448,22 @@ private struct StorageHover: View {
             .position(x: min(max(position.x, 72), width - 72), y: 9)
     }
 
-    private static func nearest(to x: CGFloat, coords: [CGPoint]) -> Int? {
+    private static func nearest(to x: CGFloat, coords: [CGPoint], runs: [Range<Int>]?) -> Int? {
         guard !coords.isEmpty else { return nil }
-        var best = 0
+        let indices: Range<Int>
+        if let runs {
+            // 留出圆点的命中半径，空档中间不吸附到很远的样本。
+            guard let run = runs.first(where: {
+                x >= coords[$0.lowerBound].x - 4 && x <= coords[$0.upperBound - 1].x + 4
+            }) else { return nil }
+            indices = run
+        } else {
+            indices = coords.indices
+        }
+        var best = indices.lowerBound
         var distance = CGFloat.greatestFiniteMagnitude
-        for (index, point) in coords.enumerated() {
-            let current = abs(point.x - x)
+        for index in indices {
+            let current = abs(coords[index].x - x)
             if current < distance {
                 distance = current
                 best = index
