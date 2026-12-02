@@ -203,8 +203,7 @@ private struct StorageChart: View {
                     if run.count == 1 {
                         StorageDot(point: Self.clamped(coords[run.lowerBound], in: plot), tint: tint)
                     } else {
-                        area(coords[run], plot: plot)
-                        line(coords[run])
+                        trend(coords[run], plot: plot)
                     }
                 }
                 // 悬停状态收在这一层里：鼠标移动只重绘游标和浮层，
@@ -274,22 +273,24 @@ private struct StorageChart: View {
         .stroke(.white.opacity(0.07), lineWidth: 1)
     }
 
-    private func area(_ coords: ArraySlice<CGPoint>, plot: CGRect) -> some View {
-        curve(coords, closeTo: plot.maxY)
-            .fill(
-                LinearGradient(
-                    colors: [tint.opacity(0.22), tint.opacity(0.02)],
-                    startPoint: .top, endPoint: .bottom
-                )
-            )
+    private func trend(_ coords: ArraySlice<CGPoint>, plot: CGRect) -> some View {
+        Canvas { context, _ in
+            guard let first = coords.first, let last = coords.last else { return }
+            let line = curve(coords)
+            var area = line
+            area.addLine(to: CGPoint(x: last.x, y: plot.maxY))
+            area.addLine(to: CGPoint(x: first.x, y: plot.maxY))
+            area.closeSubpath()
+            context.fill(area, with: .linearGradient(
+                Gradient(colors: [tint.opacity(0.22), tint.opacity(0.02)]),
+                startPoint: CGPoint(x: 0, y: plot.minY), endPoint: CGPoint(x: 0, y: plot.maxY)
+            ))
+            context.stroke(line, with: .color(tint), style: StrokeStyle(lineWidth: 1.8, lineCap: .round, lineJoin: .round))
+        }
+        .allowsHitTesting(false)
     }
 
-    private func line(_ coords: ArraySlice<CGPoint>) -> some View {
-        curve(coords, closeTo: nil)
-            .stroke(tint, style: StrokeStyle(lineWidth: 1.6, lineCap: .round, lineJoin: .round))
-    }
-
-    private func curve(_ coords: ArraySlice<CGPoint>, closeTo bottom: CGFloat?) -> Path {
+    private func curve(_ coords: ArraySlice<CGPoint>) -> Path {
         var path = Path()
         guard let first = coords.first else { return path }
         path.move(to: first)
@@ -327,11 +328,6 @@ private struct StorageChart: View {
             }
         } else {
             for point in coords.dropFirst() { path.addLine(to: point) }
-        }
-        if let bottom, let last = coords.last {
-            path.addLine(to: CGPoint(x: last.x, y: bottom))
-            path.addLine(to: CGPoint(x: first.x, y: bottom))
-            path.closeSubpath()
         }
         return path
     }
