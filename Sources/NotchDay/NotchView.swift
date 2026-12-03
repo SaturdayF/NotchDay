@@ -44,14 +44,14 @@ struct NotchView: View {
         )
 
         Color.black
-            .frame(width: width + 2 * shoulder, height: height + sizing.topBleed)
+            .frame(width: width + 2 * shoulder, height: height)
             .overlay(alignment: .top) {
                 expandedContents
                     .opacity(expanded ? 1 : 0)
                     .allowsHitTesting(expanded)
                     .accessibilityHidden(!expanded)
                     .animation(contentAnimation, value: expanded)
-                    .padding(.top, sizing.topBleed + sizing.hardwareHeight + NotchSizing.expandedTopInset)
+                    .padding(.top, sizing.hardwareHeight + NotchSizing.expandedTopInset)
             }
             .overlay(alignment: .topLeading) {
                 let size = expanded ? 52.0 : min(20.0, sizing.hardwareHeight - 8)
@@ -60,9 +60,9 @@ struct NotchView: View {
                     .clipShape(.rect(cornerRadius: expanded ? 9 : 4))
                     .offset(
                         x: shoulder + (expanded ? NotchSizing.cardInset : 7),
-                        y: sizing.topBleed + (expanded
+                        y: expanded
                             ? sizing.hardwareHeight + NotchSizing.expandedTopInset
-                            : (sizing.hardwareHeight - size) / 2)
+                            : (sizing.hardwareHeight - size) / 2
                     )
                     .opacity(coverVisible ? 1 : 0)
                     .animation(wingContentAnimation, value: model.desktopWingsVisible)
@@ -74,7 +74,6 @@ struct NotchView: View {
                     color: model.musicTint, active: model.mode == .compact && model.showsCompactPlayback
                 )
                     .frame(height: sizing.hardwareHeight)
-                    .padding(.top, sizing.topBleed)
                     .padding(.trailing, shoulder + 8)
                     .opacity(model.mode == .compact && model.showsCompactPlayback ? 1 : 0)
                     .animation(wingContentAnimation, value: model.desktopWingsVisible)
@@ -91,7 +90,6 @@ struct NotchView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(expanded ? "收起灵动岛" : "展开灵动岛")
-                    .padding(.top, sizing.topBleed)
                 }
             }
             .clipShape(outline)

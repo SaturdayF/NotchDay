@@ -83,7 +83,7 @@ struct LockBadgeSurface: View {
         let showsOutline = phase.inWing || phase == .music || phase == .fadingMusic
         let shoulder = showsOutline ? sizing.shoulder(for: .locked) : 0
         let lockedWidth = sizing.bodyWidth(for: .locked, playing: false)
-        let height = sizing.hardwareHeight + sizing.topBleed
+        let height = sizing.hardwareHeight
         let musicWidth = sizing.bodyWidth(for: .compact, playing: true)
         let activeWidth = playback == nil ? lockedWidth + LockBadgeMotion.leftMargin : musicWidth
         let width = showsOutline ? activeWidth : sizing.hardwareWidth
@@ -117,12 +117,11 @@ struct LockBadgeSurface: View {
                 AlbumArtwork(image: playback.artwork, tint: playback.tint)
                     .frame(width: size, height: size)
                     .clipShape(.rect(cornerRadius: 4))
-                    .offset(x: shoulder + 7, y: sizing.topBleed + (sizing.hardwareHeight - size) / 2)
+                    .offset(x: shoulder + 7, y: (sizing.hardwareHeight - size) / 2)
             }
             .overlay(alignment: .topTrailing) {
                 PlaybackPips(color: playback.tint, active: false)
                     .frame(height: sizing.hardwareHeight)
-                    .padding(.top, sizing.topBleed)
                     .padding(.trailing, shoulder + 8)
             }
             .clipShape(NotchOutline(shoulder: shoulder, corner: sizing.compactCorner))
@@ -151,7 +150,6 @@ struct LockBadgeSurface: View {
         // Keep the mask anchored to the camera housing even while the shape widens.
         .clipped()
         .frame(width: lockedWidth, alignment: .leading)
-        .padding(.top, sizing.topBleed)
         .animation(LockBadgeMotion.glyphEntrance(reduceMotion: reduceMotion), value: phase.entered)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(phase.open ? "打开的白锁" : "白锁")
@@ -259,7 +257,7 @@ final class LockBadge {
         guard let window = prepareWindow(on: display, redraw: needsFirstFrame) else { return false }
 
         let sizing = display.sizing
-        let height = sizing.hardwareHeight + sizing.topBleed
+        let height = sizing.hardwareHeight
         let playing = state.playback != nil
         let hoverWidth = playing ? sizing.bodyWidth(for: .compact, playing: true)
             : sizing.bodyWidth(for: .locked, playing: false) + LockBadgeMotion.leftMargin
@@ -295,7 +293,7 @@ final class LockBadge {
         }
 
         let width = LockBadgeMotion.width(for: sizing)
-        let height = sizing.hardwareHeight + sizing.topBleed
+        let height = sizing.hardwareHeight
         let frame = display.topFrame(size: CGSize(
             width: width + 2 * LockBadgeMotion.shadowAllowance, height: height + LockBadgeMotion.shadowAllowance
         ))
