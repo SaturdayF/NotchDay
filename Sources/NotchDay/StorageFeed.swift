@@ -101,28 +101,52 @@ enum StorageLog {
             if Task.isCancelled { return [] }
             guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
             for line in text.split(separator: "\n") {
-                let fields = line.split(separator: ",")
-                guard fields.count >= 2,
-                      let date = formatter.date(from: String(fields[0])),
-                      let used = Int64(fields[1].trimmingCharacters(in: .whitespaces)) else { continue }
-                points.append(StoragePoint(date: date, used: used, bucketDays: 0))
+                if let point = parse(line, formatter: formatter) { points.append(point) }
             }
         }
         return points.sorted { $0.date < $1.date }
     }
 
-    static func append(date: Date, used: Int64, total: Int64) {
+    // 只有最近一小时的记录会影响下次采样，跨月时才需要查上个月的文件。
+    static func latestSample(since cutoff: Date, now: Date) -> Date? {
+        let current = fileURL(for: now)
+        let previous = fileURL(for: cutoff)
+        let formatter = timestampFormatter()
+        for url in current == previous ? [current] : [current, previous] {
+            guard let text = try? String(contentsOf: url, encoding: .utf8) else { continue }
+            for line in text.split(separator: "\n").reversed() {
+                if let point = parse(line, formatter: formatter), point.date <= now {
+                    if point.date >= cutoff { return point.date }
+                    break
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parse(_ line: Substring, formatter: DateFormatter) -> StoragePoint? {
+        let fields = line.split(separator: ",")
+        guard fields.count >= 2, let used = Int64(fields[1].trimmingCharacters(in: .whitespaces)) else { return nil }
+        // 兼容旧版 CSV 的本地时间，新记录带时区以便在切换时区后继续计时。
+        let timestamp = String(fields[0])
+        let date = timestamp.contains("T") ? try? Date(timestamp, strategy: .iso8601) : formatter.date(from: timestamp)
+        guard let date else { return nil }
+        return StoragePoint(date: date, used: used, bucketDays: 0)
+    }
+
+    static func append(date: Date, used: Int64, total: Int64) throws {
         let fileManager = FileManager.default
         prepare()
         let url = fileURL(for: date)
         if !fileManager.fileExists(atPath: url.path) {
-            try? "time,used_bytes,total_bytes\n".write(to: url, atomically: true, encoding: .utf8)
+            try "time,used_bytes,total_bytes\n".write(to: url, atomically: true, encoding: .utf8)
+            prune(fileManager)
         }
-        guard let handle = try? FileHandle(forWritingTo: url) else { return }
+        let handle = try FileHandle(forWritingTo: url)
         defer { try? handle.close() }
-        let line = "\(timestampFormatter().string(from: date)),\(used),\(total)\n"
-        _ = try? handle.seekToEnd()
-        try? handle.write(contentsOf: Data(line.utf8))
+        let line = "\(date.ISO8601Format()),\(used),\(total)\n"
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data(line.utf8))
     }
 
     static func fileURL(for date: Date) -> URL {
@@ -160,12 +184,15 @@ enum StorageLog {
 final class StorageFeed {
     private(set) var snapshot: StorageSnapshot?
     private(set) var series: [StoragePoint] = []
+    private(set) var seriesDate = Date()
+    private(set) var comparison: (point: StoragePoint, title: String)?
     private(set) var range: StorageRange = .day
 
     private var rawPoints: [StoragePoint] = []
     private var availability: [StorageRange: Bool] = [:]
     private var lastSampleAt: Date?
     private var activation: Task<Void, Never>?
+    private var cardVisible = false
     private var sampler: Task<Void, Never>?
 
     private static let sampleInterval: TimeInterval = 3600
@@ -175,7 +202,7 @@ final class StorageFeed {
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification] {
             workspace.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, self.sampler != nil else { return }
+                    guard let self, self.cardVisible, self.sampler != nil else { return }
                     self.refreshSnapshot()
                 }
             }
@@ -186,23 +213,12 @@ final class StorageFeed {
         availability[range] ?? false
     }
 
-    /// 区间是否可用。1 天与全部只要有记录就能画（单点也显示），
-    /// 更长区间需要记录跨度覆盖且至少两个点，避免用几天的数据冒充一年。
-    /// 同时看点数是为了处理长时间未运行的情况：跨度够了但最近 24 小时只有一条，
-    /// 1 天区间会是一片空白，看起来像历史记录丢了。
+    /// 只要有任何记录，所有区间都可选。区间比记录长时按已有跨度显示，
+    /// 不让用户因为「还没攒够一年」而点不动。
     private func recomputeAvailability() {
-        let now = Date()
-        let historySpan = rawPoints.first.map { now.timeIntervalSince($0.date) } ?? 0
-        let total = rawPoints.count
+        let hasData = !rawPoints.isEmpty
         var map: [StorageRange: Bool] = [:]
-        for range in StorageRange.allCases {
-            let count = sampleCount(range, now: now)
-            if let span = range.span, range != .day {
-                map[range] = count >= 2 && historySpan >= span - 3600
-            } else {
-                map[range] = count >= 2 || (count == 1 && total == 1)
-            }
-        }
+        for range in StorageRange.allCases { map[range] = hasData }
         availability = map
     }
 
@@ -212,26 +228,27 @@ final class StorageFeed {
         rebuildSeries()
     }
 
-    /// 打开卡片：立刻读一次容量，并按“上次采样 + 1 小时”的节奏继续采样。
     func activate() {
-        guard activation == nil, sampler == nil else { return }
+        guard !cardVisible else { return }
+        cardVisible = true
         activation = Task { [weak self] in
             guard let self else { return }
-            await load()
+            // 读历史期间若恰好写入了新样本，用包含新记录的结果刷新卡片。
+            var before: Date?
+            repeat {
+                before = lastSampleAt
+                await load()
+            } while !Task.isCancelled && before != lastSampleAt
             guard !Task.isCancelled else { return }
-            // 打开卡片先读一次当前容量，日志写入仍按每小时一条。
-            self.refreshSnapshot()
-            self.activation = nil
-            self.startSampler()
+            if sampler != nil { refreshSnapshot() }
+            activation = nil
         }
     }
 
-    /// 收起卡片：停止采样，不做任何后台 I/O。
     func deactivate() {
+        cardVisible = false
         activation?.cancel()
         activation = nil
-        sampler?.cancel()
-        sampler = nil
         rawPoints = []
     }
 
@@ -246,46 +263,55 @@ final class StorageFeed {
         }
         guard !Task.isCancelled else { return }
         rawPoints = points
-        lastSampleAt = points.last?.date
         recomputeAvailability()
         clampRange()
         rebuildSeries()
     }
 
-    private func startSampler() {
-        sampler?.cancel()
+    func setDisplayAwake(_ awake: Bool) {
+        if !awake {
+            sampler?.cancel()
+            sampler = nil
+            return
+        }
+        guard sampler == nil else { return }
         sampler = Task { [weak self] in
             while !Task.isCancelled {
                 guard let self else { return }
-                if self.shouldSample {
-                    self.sample()
+                let now = Date()
+                if lastSampleAt == nil {
+                    lastSampleAt = StorageLog.latestSample(since: now.addingTimeInterval(-Self.sampleInterval), now: now)
                 }
-                let due = (self.lastSampleAt ?? Date()).addingTimeInterval(Self.sampleInterval)
-                let wait = max(1, due.timeIntervalSinceNow)
+                let wait: TimeInterval
+                if let lastSampleAt, (0..<Self.sampleInterval).contains(now.timeIntervalSince(lastSampleAt)) {
+                    wait = lastSampleAt.addingTimeInterval(Self.sampleInterval).timeIntervalSince(now)
+                } else {
+                    // 容量或日志暂时不可用时稍后重试，避免循环查询。
+                    wait = sample() ? Self.sampleInterval : 60
+                }
                 do { try await Task.sleep(for: .seconds(wait)) } catch { return }
             }
         }
     }
 
-    private var shouldSample: Bool {
-        guard let lastSampleAt else { return true }
-        return Date().timeIntervalSince(lastSampleAt) >= Self.sampleInterval
-    }
-
-    private func sample() {
-        guard let snapshot = readSnapshot() else { return }
+    private func sample() -> Bool {
+        guard let snapshot = readSnapshot() else { return false }
         let now = Date()
         self.snapshot = snapshot
+        do {
+            try StorageLog.append(date: now, used: snapshot.used, total: snapshot.total)
+        } catch { return false }
         lastSampleAt = now
+        guard cardVisible, activation == nil else { return true }
         let point = StoragePoint(date: now, used: snapshot.used, bucketDays: 0)
         let index = rawPoints.last.map { $0.date > now } == true
             ? rawPoints.firstIndex { $0.date > now } ?? rawPoints.endIndex
             : rawPoints.endIndex
         rawPoints.insert(point, at: index)
-        StorageLog.append(date: now, used: snapshot.used, total: snapshot.total)
         recomputeAvailability()
         clampRange()
         rebuildSeries()
+        return true
     }
 
     private func refreshSnapshot() {
@@ -309,22 +335,43 @@ final class StorageFeed {
     }
 
     private func rebuildSeries() {
-        series = aggregate(range, now: Date())
+        seriesDate = Date()
+        series = aggregate(range, now: seriesDate)
+        guard range != .day, let first = rawPoints.first, first.date <= seriesDate else {
+            comparison = nil
+            return
+        }
+        if let span = range.span,
+           let baseline = rawPoints.last(where: { seriesDate.timeIntervalSince($0.date) >= span }) {
+            comparison = (baseline, range.deltaTitle)
+        } else {
+            comparison = (first, StorageRange.all.deltaTitle)
+        }
     }
 
+    /// 取区间内的原始采样，并给出分桶粒度。
+    /// 记录跨度还不够长时按已有跨度自适应分桶：否则选了「1 年」却因为
+    /// 只有三天记录被并成一个点，等于什么都看不到。
     private func window(_ range: StorageRange, now: Date) -> (points: ArraySlice<StoragePoint>, bucketDays: Int) {
-        guard let first = rawPoints.first, let last = rawPoints.last else { return ([], 0) }
-        let span = range.span ?? max(86_400, last.date.timeIntervalSince(first.date))
-        let days = range == .all ? max(1, Int((span / 86_400 / 50).rounded(.up))) : range.bucketDays
+        guard let first = rawPoints.first else { return ([], 0) }
+        if range == .day {
+            let start = now.addingTimeInterval(-86_400)
+            let lower = rawPoints.lastIndex { $0.date < start }.map { $0 + 1 } ?? rawPoints.startIndex
+            let recent = rawPoints[lower...].prefix { $0.date <= now }
+            return (recent, 0)
+        }
+        let covered = now.timeIntervalSince(first.date)
+        let span: TimeInterval
+        let days: Int
+        if let fixed = range.span, covered >= fixed - 86_400 {
+            span = fixed
+            days = max(1, range.bucketDays)
+        } else {
+            span = max(86_400, covered)
+            days = max(1, Int((span / 86_400 / 50).rounded(.up)))
+        }
         let start = now.addingTimeInterval(-span)
         return (rawPoints.drop(while: { $0.date < start }), days)
-    }
-
-    private func sampleCount(_ range: StorageRange, now: Date) -> Int {
-        let (points, days) = window(range, now: now)
-        guard let first = points.first, let last = points.last else { return 0 }
-        if days == 0 { return points.count }
-        return bucket(first.date, days: days) == bucket(last.date, days: days) ? 1 : 2
     }
 
     private func aggregate(_ range: StorageRange, now: Date) -> [StoragePoint] {
@@ -346,6 +393,11 @@ final class StorageFeed {
     }
 
     private func bucket(_ date: Date, days: Int) -> Int {
-        Int((date.timeIntervalSinceReferenceDate / (86_400 * Double(days))).rounded(.down))
+        // 按本地自然日归并。直接拿时间戳除 86400 会以 UTC 零点分界，
+        // 东八区会把早上 8 点当成新的一天，「每天最后一次采样」就取错了。
+        let calendar = Calendar.current
+        let base = calendar.startOfDay(for: Date(timeIntervalSince1970: 0))
+        let day = calendar.dateComponents([.day], from: base, to: calendar.startOfDay(for: date)).day ?? 0
+        return day / days
     }
 }

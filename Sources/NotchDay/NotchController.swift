@@ -69,13 +69,21 @@ final class NotchController: NSObject {
             self, selector: #selector(displaySlept), name: NSWorkspace.screensDidSleepNotification, object: nil
         )
         NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(displaySlept), name: NSWorkspace.willSleepNotification, object: nil
+        )
+        NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(activeSpaceChanged), name: NSWorkspace.activeSpaceDidChangeNotification, object: nil
         )
+        storage.setDisplayAwake(NSScreen.screens.contains { screen in
+            guard let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return false }
+            return CGDisplayIsAsleep(id.uint32Value) == 0
+        })
     }
 
     func stop() {
         calendar.stop()
         model.music.stop()
+        storage.setDisplayAwake(false)
         storage.deactivate()
         pendingHover?.cancel()
         pendingRestore?.cancel()
@@ -329,6 +337,7 @@ final class NotchController: NSObject {
     }
 
     @objc private func displayWoke() {
+        storage.setDisplayAwake(true)
         if Self.systemLockStatus == true {
             if !systemLocked { screenLocked() }
             else if let display { lockBadge.show(on: display) }
@@ -338,6 +347,7 @@ final class NotchController: NSObject {
     }
 
     @objc private func displaySlept() {
+        storage.setDisplayAwake(false)
         lockBadge.pauseHover()
     }
 
