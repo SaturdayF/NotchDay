@@ -123,11 +123,12 @@ final class NotchController: NSObject {
             return
         }
 
-        let sizingChanged = self.display?.sizing != display.sizing
+        // 锁屏期间 display 会随屏幕变化，桌面视图可能仍在使用锁屏前的尺寸。
+        let sizingChanged = hostingView?.rootView.sizing != display.sizing
         self.display = display
         let panel = self.panel ?? makePanel()
         self.panel = panel
-        if hostingView == nil || sizingChanged {
+        if sizingChanged {
             let view = NotchView(
                 model: model,
                 calendar: calendar,
@@ -317,6 +318,7 @@ final class NotchController: NSObject {
             return
         }
         movePanelToCurrentSpace()
+        refreshDisplay()
     }
 
     private func movePanelToCurrentSpace() {
@@ -571,24 +573,21 @@ struct NotchDisplay: Equatable {
     let hasHardwareNotch: Bool
 
     var panelFrame: CGRect {
-        let size = sizing.maximumSize
-        return topFrame(size: CGSize(width: size.width, height: size.height + sizing.topBleed))
+        topFrame(size: sizing.maximumSize)
     }
 
     func topFrame(size: CGSize) -> CGRect {
         return CGRect(
-            x: anchor.x - size.width / 2, y: anchor.y + sizing.topBleed - size.height,
+            x: anchor.x - size.width / 2, y: anchor.y - size.height,
             width: size.width, height: size.height
         )
     }
 
-    static func availableTopBleed(above frame: CGRect, screenFrames: [CGRect]) -> CGFloat {
-        let maximum: CGFloat = 4
-        // AppKit uses a shared desktop. The overscan strip can land on a screen above this one.
-        return screenFrames.reduce(maximum) { available, other in
-            guard other.maxY > frame.maxY, other.maxX > frame.minX, other.minX < frame.maxX else { return available }
-            return min(available, max(0, other.minY - frame.maxY).rounded(.down))
-        }
+    static func compactHeight(safeTop: CGFloat, menuHeight: CGFloat, statusHeight: CGFloat, scale: CGFloat) -> CGFloat {
+        let height = safeTop > 0 ? safeTop : statusHeight
+        // 自动隐藏菜单栏时，顶部可能只剩几像素的触发区。
+        let limit = menuHeight >= 16 ? min(height, menuHeight) : height
+        return (limit * scale).rounded(.down) / scale
     }
 
     @MainActor
@@ -615,10 +614,14 @@ struct NotchDisplay: Equatable {
             anchor: CGPoint(x: anchorX, y: frame.maxY),
             sizing: NotchSizing(
                 hardwareWidth: width,
-                hardwareHeight: max(screen.safeAreaInsets.top, NSStatusBar.system.thickness),
+                hardwareHeight: compactHeight(
+                    safeTop: screen.safeAreaInsets.top,
+                    menuHeight: frame.maxY - screen.visibleFrame.maxY,
+                    statusHeight: NSStatusBar.system.thickness,
+                    scale: screen.backingScaleFactor
+                ),
                 availableWidth: max(220, frame.width - 50),
-                screenHeight: frame.height,
-                topBleed: hasHardwareNotch ? availableTopBleed(above: frame, screenFrames: screens.map(\.frame)) : 0
+                screenHeight: frame.height
             ),
             spaceIdentifier: spaceIdentifier,
             hasHardwareNotch: hasHardwareNotch

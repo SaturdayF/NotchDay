@@ -103,7 +103,6 @@ struct StoragePage: View {
                     points: feed.series,
                     start: window.start,
                     end: window.end,
-                    hourly: feed.range == .day,
                     tint: tint
                 )
             } else {
@@ -179,7 +178,6 @@ private struct StorageChart: View {
     let points: [StoragePoint]
     let start: Date
     let end: Date
-    let hourly: Bool
     let tint: Color
 
     var body: some View {
@@ -275,42 +273,61 @@ private struct StorageChart: View {
         var path = Path()
         guard let first = coords.first else { return path }
         path.move(to: first)
-        if !hourly, coords.count > 2, let last = coords.last {
-            // 首尾各补一个端点，让曲线穿过全部采样点。
-            let nodes = [first] + coords + [last]
-            var knots = [CGFloat](repeating: 0, count: nodes.count)
-            for index in 1..<nodes.count {
-                let dx = nodes[index].x - nodes[index - 1].x
-                let dy = nodes[index].y - nodes[index - 1].y
-                // 向心参数化：节点间距取欧氏距离的平方根，采样间隔忽大忽小时
-                // 曲线也不会回折或鼓包。
-                knots[index] = knots[index - 1] + max(sqrt(hypot(dx, dy)), 0.5)
-            }
-            for index in 1..<(nodes.count - 2) {
-                let p0 = nodes[index - 1], p1 = nodes[index]
-                let p2 = nodes[index + 1], p3 = nodes[index + 2]
-                let t0 = knots[index - 1], t1 = knots[index]
-                let t2 = knots[index + 1], t3 = knots[index + 2]
-                let span = t2 - t1
-                guard span > 0, t1 > t0, t3 > t2, t3 > t1 else { continue }
-                let leaving = CGPoint(
-                    x: (p1.x - p0.x) / (t1 - t0) - (p2.x - p0.x) / (t2 - t0) + (p2.x - p1.x) / span,
-                    y: (p1.y - p0.y) / (t1 - t0) - (p2.y - p0.y) / (t2 - t0) + (p2.y - p1.y) / span
-                )
-                let arriving = CGPoint(
-                    x: (p2.x - p1.x) / span - (p3.x - p1.x) / (t3 - t1) + (p3.x - p2.x) / (t3 - t2),
-                    y: (p2.y - p1.y) / span - (p3.y - p1.y) / (t3 - t1) + (p3.y - p2.y) / (t3 - t2)
-                )
-                path.addCurve(
-                    to: p2,
-                    control1: CGPoint(x: p1.x + leaving.x * span / 3, y: p1.y + leaving.y * span / 3),
-                    control2: CGPoint(x: p2.x - arriving.x * span / 3, y: p2.y - arriving.y * span / 3)
-                )
-            }
-        } else {
-            for point in coords.dropFirst() { path.addLine(to: point) }
+        let slopes = tangents(coords)
+        for i in coords.indices.dropFirst() {
+            let start = coords[i - 1]
+            let end = coords[i]
+            let offset = (end.x - start.x) / 3
+            path.addCurve(
+                to: end,
+                control1: CGPoint(x: start.x + offset, y: start.y + slopes[i - 1] * offset),
+                control2: CGPoint(x: end.x - offset, y: end.y - slopes[i] * offset)
+            )
         }
         return path
+    }
+
+    // 自然三次样条。联立求解每个采样点的切线，让相邻曲段的弯曲程度平滑过渡。
+    private func tangents(_ points: [CGPoint]) -> [CGFloat] {
+        let count = points.count
+        guard count > 1 else { return [] }
+        var coefficient = [CGFloat](repeating: 0, count: count)
+        var slopes = coefficient
+        for i in points.indices {
+            let point = points[i]
+            let left = points[max(0, i - 1)]
+            let right = points[min(count - 1, i + 1)]
+            let before = point.x > left.x ? 1 / (point.x - left.x) : 0
+            let after = right.x > point.x ? 1 / (right.x - point.x) : 0
+            let rise = (point.y - left.y) * before * before + (right.y - point.y) * after * after
+            var diagonal = 2 * (before + after)
+            var value = 3 * rise
+            if i > 0 {
+                diagonal -= before * coefficient[i - 1]
+                value -= before * slopes[i - 1]
+            }
+            guard diagonal > 0 else { continue }
+            coefficient[i] = after / diagonal
+            slopes[i] = value / diagonal
+        }
+        for i in points.indices.dropLast().reversed() {
+            slopes[i] -= coefficient[i] * slopes[i + 1]
+        }
+        // 长时间没有采样时，限制控制点越过两端读数的距离，两侧仍共用同一条切线。
+        for i in points.indices.dropFirst() {
+            let start = points[i - 1]
+            let end = points[i]
+            let offset = (end.x - start.x) / 3
+            guard offset > 0 else { continue }
+            let margin: CGFloat = 4
+            let low = max(0, min(start.y, end.y) - margin)
+            let high = min(Self.plotHeight, max(start.y, end.y) + margin)
+            let outgoing = min(high, max(low, start.y + slopes[i - 1] * offset))
+            let incoming = min(high, max(low, end.y - slopes[i] * offset))
+            slopes[i - 1] = (outgoing - start.y) / offset
+            slopes[i] = (end.y - incoming) / offset
+        }
+        return slopes
     }
 
     /// 单点常常落在绘图区右边缘，向内收 4pt 以免圆点被裁掉一半。
