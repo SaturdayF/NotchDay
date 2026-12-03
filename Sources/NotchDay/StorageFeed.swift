@@ -195,7 +195,7 @@ final class StorageFeed {
     private var cardVisible = false
     private var sampler: Task<Void, Never>?
 
-    static let sampleInterval: TimeInterval = 3600
+    private static let sampleInterval: TimeInterval = 3600
 
     init() {
         let workspace = NSWorkspace.shared.notificationCenter

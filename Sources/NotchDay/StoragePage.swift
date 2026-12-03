@@ -196,20 +196,17 @@ private struct StorageChart: View {
                 )
             }
 
-            let runs = Self.runs(points, hourly: hourly)
             ZStack(alignment: .topLeading) {
                 grid(plot: plot)
-                ForEach(runs, id: \.lowerBound) { run in
-                    if run.count == 1 {
-                        StorageDot(point: Self.clamped(coords[run.lowerBound], in: plot), tint: tint)
-                    } else {
-                        trend(coords[run], plot: plot)
-                    }
+                if coords.count == 1 {
+                    StorageDot(point: Self.clamped(coords[0], in: plot), tint: tint)
+                } else if coords.count > 1 {
+                    trend(coords, plot: plot)
                 }
                 // 悬停状态收在这一层里：鼠标移动只重绘游标和浮层，
                 // 不会连带把整张卡片重新求值。
                 StorageHover(
-                    points: points, coords: coords, runs: hourly ? runs : nil, plot: plot,
+                    points: points, coords: coords, plot: plot,
                     width: geometry.size.width, tint: tint
                 )
                 ticks(bounds: bounds, plot: plot)
@@ -219,22 +216,6 @@ private struct StorageChart: View {
         .accessibilityElement()
         .accessibilityLabel("储存空间趋势")
         .accessibilityValue(chartSummary)
-    }
-
-    static func runs(_ points: [StoragePoint], hourly: Bool) -> [Range<Int>] {
-        guard !points.isEmpty else { return [] }
-        guard hourly else { return [points.indices] }
-        var result: [Range<Int>] = []
-        var start = 0
-        for i in points.indices.dropFirst() {
-            let gap = points[i].date.timeIntervalSince(points[i - 1].date)
-            if gap >= 2 * StorageFeed.sampleInterval {
-                result.append(start..<i)
-                start = i
-            }
-        }
-        result.append(start..<points.endIndex)
-        return result
     }
 
     private var chartSummary: String {
@@ -273,7 +254,7 @@ private struct StorageChart: View {
         .stroke(.white.opacity(0.07), lineWidth: 1)
     }
 
-    private func trend(_ coords: ArraySlice<CGPoint>, plot: CGRect) -> some View {
+    private func trend(_ coords: [CGPoint], plot: CGRect) -> some View {
         Canvas { context, _ in
             guard let first = coords.first, let last = coords.last else { return }
             let line = curve(coords)
@@ -290,13 +271,13 @@ private struct StorageChart: View {
         .allowsHitTesting(false)
     }
 
-    private func curve(_ coords: ArraySlice<CGPoint>) -> Path {
+    private func curve(_ coords: [CGPoint]) -> Path {
         var path = Path()
         guard let first = coords.first else { return path }
         path.move(to: first)
         if !hourly, coords.count > 2, let last = coords.last {
             // 首尾各补一个端点，让曲线穿过全部采样点。
-            let nodes = [first] + Array(coords) + [last]
+            let nodes = [first] + coords + [last]
             var knots = [CGFloat](repeating: 0, count: nodes.count)
             for index in 1..<nodes.count {
                 let dx = nodes[index].x - nodes[index - 1].x
@@ -396,7 +377,6 @@ private struct StorageChart: View {
 private struct StorageHover: View {
     let points: [StoragePoint]
     let coords: [CGPoint]
-    let runs: [Range<Int>]?
     let plot: CGRect
     let width: CGFloat
     let tint: Color
@@ -410,7 +390,7 @@ private struct StorageHover: View {
             .onContinuousHover { phase in
                 switch phase {
                 case let .active(location):
-                    let nearest = Self.nearest(to: location.x, coords: coords, runs: runs)
+                    let nearest = Self.nearest(to: location.x, coords: coords)
                     if nearest != index { index = nearest }
                 case .ended:
                     if index != nil { index = nil }
@@ -444,28 +424,10 @@ private struct StorageHover: View {
             .position(x: min(max(position.x, 72), width - 72), y: 9)
     }
 
-    private static func nearest(to x: CGFloat, coords: [CGPoint], runs: [Range<Int>]?) -> Int? {
-        guard !coords.isEmpty else { return nil }
-        let indices: Range<Int>
-        if let runs {
-            // 留出圆点的命中半径，空档中间不吸附到很远的样本。
-            guard let run = runs.first(where: {
-                x >= coords[$0.lowerBound].x - 4 && x <= coords[$0.upperBound - 1].x + 4
-            }) else { return nil }
-            indices = run
-        } else {
-            indices = coords.indices
-        }
-        var best = indices.lowerBound
-        var distance = CGFloat.greatestFiniteMagnitude
-        for index in indices {
-            let current = abs(coords[index].x - x)
-            if current < distance {
-                distance = current
-                best = index
-            }
-        }
-        return best
+    private static func nearest(to x: CGFloat, coords: [CGPoint]) -> Int? {
+        guard let first = coords.first, let last = coords.last,
+              x >= first.x - 4, x <= last.x + 4 else { return nil }
+        return coords.indices.min { abs(coords[$0].x - x) < abs(coords[$1].x - x) }
     }
 
     private static func label(for point: StoragePoint) -> String {
