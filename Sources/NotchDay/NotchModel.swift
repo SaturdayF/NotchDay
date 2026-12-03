@@ -60,7 +60,6 @@ struct NotchSizing: Equatable {
     let hardwareHeight: CGFloat
     let availableWidth: CGFloat
     let screenHeight: CGFloat
-    let topBleed: CGFloat
 
     var compactCorner: CGFloat { min(12, hardwareHeight * 0.33) }
 
